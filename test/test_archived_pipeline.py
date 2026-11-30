@@ -1,6 +1,7 @@
 """Regression tests for dispatching archived images to Slurm."""
 
 import asyncio
+import httpx
 import os
 import subprocess
 import struct
@@ -123,6 +124,27 @@ class ArchivedPipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(await self.worker._handle_job_completion(self.job(), "COMPLETED"))
 
+    async def test_retry_requires_fresh_backend_evidence(self):
+        job = self.job("mip_generation")
+        self.worker._submit_sbatch_job = AsyncMock(return_value="123")
+        self.worker._notify_step_failed = AsyncMock(return_value=True)
+        self.worker._notify_step_started = AsyncMock()
+        self.worker.http_client.post = AsyncMock()
+
+        for status, body, remove in [
+            (503, {}, False),
+            (409, {"detail": "downsample missing"}, True),
+            (200, {"decision": "retire"}, True),
+            (200, {"decision": "retry", "source_relative_path": job.source_relative_path,
+                   "h5_image_name": self.h5.name}, False),
+        ]:
+            self.worker.http_client.post.return_value = httpx.Response(
+                status, json=body, request=httpx.Request("POST", "http://backend"))
+            self.assertEqual(await self.worker._handle_job_completion(job, "FAILED"), remove)
+            self.assertEqual(self.worker._submit_sbatch_job.await_count, int(body.get("decision") == "retry"))
+        self.assertEqual(job.retry_count, 1)
+        self.worker._notify_step_failed.assert_awaited_once()
+
     async def test_failed_callback_failure_retains_job_for_retry(self):
         job = self.job()
         job.retry_count = 2
@@ -201,6 +223,10 @@ class ArchivedPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retry_preserves_archived_source(self):
         job = self.job()
+        self.worker.http_client.post = AsyncMock(return_value=httpx.Response(
+            200, request=httpx.Request("POST", "http://backend"),
+            json={"decision": "retry", "h5_image_name": job.h5_image_name,
+                  "source_relative_path": job.source_relative_path}))
         self.worker._submit_sbatch_job = AsyncMock(return_value="43")
         self.worker._notify_step_started = AsyncMock()
         with patch.object(self.worker, "_save_running_jobs"):

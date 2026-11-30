@@ -375,6 +375,11 @@ class PipelineWorker:
             if not os.path.isfile(image_path):
                 raise FileNotFoundError(f"Processing input is missing: {image_path}")
 
+            if step_name != "cell_crop_generation":
+                # Test an actual create on the pooled filesystem as the Slurm user.
+                with tempfile.NamedTemporaryFile(prefix=".hndb-write-check-", dir=os.path.dirname(h5_path)):
+                    pass
+
             temp_script_root_path = cfg.SlurmScriptPath
             os.makedirs(temp_script_root_path, exist_ok=True)
 
@@ -412,6 +417,8 @@ class PipelineWorker:
                 logger.error(f"无法解析作业ID: {output}")
                 return None
                 
+        except PermissionError:
+            raise
         except subprocess.CalledProcessError as e:
             logger.error(f"Sbatch 命令执行失败: {e.stderr}")
             return None
@@ -482,6 +489,9 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
     
     async def _monitor_jobs(self):
         """监控所有运行中的作业"""
+        if self.running_jobs:
+            # One coroutine owns both recovery and any subsequent Slurm retries.
+            await self._verify_recovered_jobs()
         while self.is_running:
             try:
                 # 检查 http_client 是否可用
@@ -624,6 +634,24 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                 # 检查是否可以重试
                 # An operator cancellation is intentional; never resubmit it.
                 if final_status != "CANCELLED" and job_info.retry_count < 2:
+                    url = (f"{self.core_server_url}/api/pipeline/{job_info.pipeline_id}"
+                           f"/step/{job_info.step_name}/retry-check")
+                    # Live artifact checks on the pooled disks can take over 30 seconds.
+                    response = await self.http_client.post(url, timeout=httpx.Timeout(120.0, connect=5.0))
+                    if response.status_code == 409:
+                        return await self._notify_step_failed(
+                            job_info.pipeline_id, job_info.step_name,
+                            f"Slurm {job_info.job_id}: {response.json()['detail']}",
+                        )
+                    response.raise_for_status()
+                    decision = response.json()
+                    if decision["decision"] == "retire":
+                        return True
+                    if decision["decision"] != "retry":
+                        raise ValueError("Unrecognized backend retry decision")
+                    # Old state files can lack the source path. Use the current verified identity.
+                    job_info.source_relative_path = decision["source_relative_path"]
+                    job_info.h5_image_name = decision["h5_image_name"]
                     logger.info(
                         f"作业失败: {job_info.job_id} (状态: {final_status}), 尝试重试 ({job_info.retry_count + 1}/2)")
 
@@ -676,6 +704,8 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                     error_message
                 )
 
+        except PermissionError as exc:
+            return await self._notify_step_failed(job_info.pipeline_id, job_info.step_name, str(exc))
         except Exception as e:
             logger.error(f"处理作业完成时发生错误: {e}")
             return False
@@ -894,13 +924,8 @@ async def startup_event():
     monitor_task = asyncio.create_task(worker._monitor_jobs())
     heartbeat_task = asyncio.create_task(worker._send_heartbeat())
     
-    # 验证恢复的任务
-    if worker.running_jobs:
-        verify_task = asyncio.create_task(worker._verify_recovered_jobs())
-        worker.background_tasks = [monitor_task, heartbeat_task, verify_task]
-    else:
-        worker.background_tasks = [monitor_task, heartbeat_task]
-    
+    worker.background_tasks = [monitor_task, heartbeat_task]
+
     # Archived collections are queued by the backend's durable transfer
     # transaction. Never infer a complete upload from file-size stability.
     file_observer = None

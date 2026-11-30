@@ -1,6 +1,7 @@
 """Publish derived images only after a complete same-filesystem write."""
 
 import os
+from pbd_validation import complete_pbd
 import struct
 import uuid
 
@@ -99,23 +100,6 @@ def nonempty_file(path):
     try:
         return os.path.isfile(path) and os.path.getsize(path) > 0
     except OSError:
-        return False
-
-
-def complete_pbd(path):
-    """Reject empty, truncated or unrelated files before skipping a cell crop."""
-    try:
-        with open(path, 'rb') as handle:
-            header = handle.read(43)
-        if len(header) != 43 or header[:24] != b'v3d_volume_pkbitdf_encod':
-            return False
-        endian = {ord('L'): '<', ord('B'): '>'}.get(header[24])
-        if endian is None:
-            return False
-        datatype = struct.unpack(f'{endian}h', header[25:27])[0]
-        dimensions = struct.unpack(f'{endian}4I', header[27:43])
-        return datatype in {1, 2} and all(dimensions) and os.path.getsize(path) > 43
-    except (OSError, IndexError, struct.error):
         return False
 
 

@@ -163,6 +163,39 @@ class ArchivedPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(key, self.worker.running_jobs)
         self.assertEqual(self.worker.running_jobs[key].job_id, "42")
 
+    async def test_post_submit_save_failure_recovers_by_name_without_resubmission(self):
+        job = self.job()
+        self.worker._submit_sbatch_job = AsyncMock(return_value="73")
+        save = self.worker._save_running_jobs
+        def fail_ack():
+            if next(iter(self.worker.running_jobs.values())).job_id:
+                raise OSError("disk full")
+            save()
+        with patch.object(self.worker, "_save_running_jobs", side_effect=fail_ack):
+            reply = await self.worker.start_step(job.pipeline_id, job.step_name, job.h5_image_name,
+                                                 job.source_relative_path, attempt_id="attempt-1")
+        self.assertEqual(reply["status"], "error")
+        recovered = module.PipelineWorker(worker_id="restarted")
+        try:
+            intent = next(iter(recovered.running_jobs.values()))
+            self.assertEqual(intent.job_id, "")
+            calls = []
+            def scheduler(cmd, **_kwargs):
+                calls.append(cmd)
+                return SimpleNamespace(returncode=0, stdout="73\n")
+            with patch.object(module.subprocess, "run", side_effect=scheduler):
+                self.assertTrue(recovered._recover_submission(intent))
+            self.assertTrue(all("hndb-" + intent.submission_key in args for args in calls))
+            recovered.running_jobs.clear()
+            recovered._save_running_jobs()
+            recovered._submit_sbatch_job = AsyncMock()
+            ack = await recovered.start_step(job.pipeline_id, job.step_name, job.h5_image_name,
+                                             job.source_relative_path, attempt_id="attempt-1")
+            self.assertEqual(ack["job_id"], "73")
+            recovered._submit_sbatch_job.assert_not_awaited()
+        finally:
+            await recovered.http_client.aclose()
+
     async def test_running_jobs_state_is_published_atomically(self):
         self.worker.running_jobs["pipeline-1_h5_to_v3draw"] = self.job()
         self.worker._save_running_jobs()
@@ -259,7 +292,7 @@ class ArchivedPipelineTests(unittest.IsolatedAsyncioTestCase):
             "pipeline-1", "h5_to_v3draw",
             h5_image_name=self.h5.name,
             source_relative_path="folder/nested/sample.pyramid.h5",
-            force_restart=False,
+            force_restart=False, attempt_id=None,
         )
 
 

@@ -37,9 +37,22 @@ class PublishedOutputTests(unittest.TestCase):
             target = Path(directory)/'123.v3dpbd'
             target.write_bytes(b'interrupted crop')
             self.assertFalse(complete_pbd(target))
-            payload = (b'v3d_volume_pkbitdf_encod'+b'L'+struct.pack('<h4I',1,2,1,1,1)+b'\x01\x02')
+            payload = (b'v3d_volume_pkbitdf_encod'+b'L'+struct.pack('<h4I',1,2,1,1,1)+b'\x01\x01\x02')
             publish_derived_file(target, lambda temporary: Path(temporary).write_bytes(payload), complete_pbd)
             self.assertTrue(complete_pbd(target))
+
+    def test_pbd_packets_must_account_for_every_voxel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "cell.v3dpbd"
+            for endian, marker in [("<", b"L"), (">", b"B")]:
+                for width, encoded in [(1, bytes([1, 10, 20, 34, 0])),
+                                       (2, bytes([0, 1, 0, 34, 0, 0]))]:
+                    header = b"v3d_volume_pkbitdf_encod" + marker + struct.pack(endian+"h4I", width, 4, 1, 1, 1)
+                    target.write_bytes(header + encoded)
+                    self.assertTrue(complete_pbd(target))
+                    for invalid in (encoded[:-1], encoded + bytes([128]), bytes([34, 0])):
+                        target.write_bytes(header + invalid)
+                        self.assertFalse(complete_pbd(target))
 
     def test_v3draw_rejects_truncated_payload(self):
         with tempfile.TemporaryDirectory() as directory:

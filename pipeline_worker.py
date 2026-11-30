@@ -15,7 +15,10 @@ import json
 import hmac
 import shlex
 import tempfile
+import uuid
 import asyncio
+import sqlite3
+from contextlib import closing
 import subprocess
 import logging
 import httpx
@@ -49,6 +52,7 @@ class StartStepRequest(BaseModel):
     h5_image_name: str
     source_relative_path: Optional[str] = None
     force_restart: bool = False
+    attempt_id: Optional[str] = None
 
 class StepStatusEnum(str, PyEnum):
     """步骤状态枚举"""
@@ -87,6 +91,8 @@ class JobInfo:
     source_relative_path: Optional[str] = None
     status: str = "PENDING"
     retry_count: int = 0
+    attempt_id: Optional[str] = None
+    submission_key: Optional[str] = None
 
 class PipelineWorker:
     """Pipeline Worker 主类"""
@@ -136,7 +142,9 @@ class PipelineWorker:
                     "h5_image_name": job_info.h5_image_name,
                     "source_relative_path": job_info.source_relative_path,
                     "status": job_info.status,
-                    "retry_count": job_info.retry_count
+                    "retry_count": job_info.retry_count,
+                    "attempt_id": job_info.attempt_id,
+                    "submission_key": job_info.submission_key,
                 }
 
             state_path = os.path.abspath(self.running_jobs_file)
@@ -164,6 +172,7 @@ class PipelineWorker:
 
         except Exception as e:
             logger.error(f"保存运行中任务失败: {e}")
+            raise
 
     def _load_running_jobs(self):
         """从文件加载正在运行的任务"""
@@ -187,7 +196,9 @@ class PipelineWorker:
                     h5_image_name=job_data.get("h5_image_name"),
                     source_relative_path=job_data.get("source_relative_path"),
                     status=job_data["status"],
-                    retry_count=job_data.get("retry_count", 0)
+                    retry_count=job_data.get("retry_count", 0),
+                    attempt_id=job_data.get("attempt_id"),
+                    submission_key=job_data.get("submission_key")
                 )
                 self.running_jobs[job_key] = job_info
 
@@ -195,6 +206,7 @@ class PipelineWorker:
 
         except Exception as e:
             logger.error(f"加载运行中任务失败: {e}")
+            raise
 
     async def _verify_recovered_jobs(self):
         """验证恢复的任务是否仍在运行"""
@@ -241,6 +253,68 @@ class PipelineWorker:
         except Exception as e:
             logger.error(f"清理运行任务文件失败: {e}")
 
+    def _submission_receipt(self, attempt, job_id=None):
+        if not attempt:
+            return None
+        # Keep receipts independently of the active-job list, including after restart.
+        with closing(sqlite3.connect(str(self.running_jobs_file) + ".receipts.sqlite")) as receipts, receipts:
+            receipts.execute("CREATE TABLE IF NOT EXISTS submissions (attempt TEXT PRIMARY KEY, job TEXT NOT NULL)")
+            if job_id:
+                receipts.execute("INSERT OR IGNORE INTO submissions VALUES (?, ?)", (attempt, job_id))
+            row = receipts.execute("SELECT job FROM submissions WHERE attempt=?", (attempt,)).fetchone()
+            if job_id and row[0] != job_id:
+                raise RuntimeError("Conflicting Slurm acknowledgement for one attempt")
+            return row[0] if row else None
+
+    async def _submit_tracked(self, job):
+        key = f"{job.pipeline_id}_{job.step_name}"
+        job.submission_key = str(uuid.uuid4())
+        job.job_id = ""
+        job.status = "SUBMITTING"
+        job.submit_time = datetime.now()
+        self.running_jobs[key] = job
+        try:
+            self._save_running_jobs()
+        except OSError:
+            # No sbatch invocation has occurred. Recovery may safely retry this intent.
+            job.status = "SUBMIT_FAILED"
+            raise
+        try:
+            job_id = await self._submit_sbatch_job(job.pipeline_id, job.step_name,
+                                                   job.h5_image_name, job.source_relative_path)
+        except PermissionError as exc:
+            job.status = "SUBMIT_FAILED"
+            self._save_running_jobs()
+            logger.error("Submission rejected: %s", exc)
+            raise
+        if job_id:
+            job.job_id = job_id
+            job.status = "PENDING"
+        else:
+            job.status = "SUBMIT_FAILED"
+        self._save_running_jobs()
+        self._submission_receipt(job.attempt_id, job_id)
+        return job_id
+
+    def _recover_submission(self, job):
+        name = "hndb-" + job.submission_key
+        # Accounting can lag behind the active queue. Never guess or submit again.
+        ids = set()
+        for cmd in (["squeue", "-h", "-n", name, "-o", "%i"],
+                    ["sacct", "-X", "-n", "-P", "--name", name, "-S",
+                     job.submit_time.strftime("%Y-%m-%d"), "-o", "JobIDRaw"]):
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            if result.returncode == 0:
+                ids.update(line.strip() for line in result.stdout.splitlines() if line.strip().isdigit())
+        if len(ids) == 1:
+            job.job_id = ids.pop()
+            job.status = "PENDING"
+            self._save_running_jobs()
+            self._submission_receipt(job.attempt_id, job.job_id)
+            return True
+        logger.warning("Slurm submission %s awaits reconciliation (%d matches)", name, len(ids))
+        return False
+
     async def start_step(
         self,
         pipeline_id: str,
@@ -248,6 +322,7 @@ class PipelineWorker:
         h5_image_name: Optional[str] = None,
         source_relative_path: Optional[str] = None,
         force_restart: bool = False,
+        attempt_id: Optional[str] = None,
     ) -> dict:
         """开始执行处理步骤"""
         try:
@@ -256,30 +331,19 @@ class PipelineWorker:
             # 检查是否已有该步骤在运行
             job_key = f"{pipeline_id}_{step_name}"
             if job_key in self.running_jobs:
-                logger.warning(f"步骤 {pipeline_id}/{step_name} 已在运行中")
-                return {"status": "already_running", "job_id": self.running_jobs[job_key].job_id}
-            
-            # 提交 sbatch 作业
-            job_id = await self._submit_sbatch_job(
-                pipeline_id, step_name, h5_image_name, source_relative_path
-            )
-            
-            if job_id:
-                # 记录作业信息
-                job_info = JobInfo(
-                    job_id=job_id,
-                    pipeline_id=pipeline_id,
-                    step_name=step_name,
-                    submit_time=datetime.now(),
-                    last_check_time=datetime.now(),
-                    h5_image_name=h5_image_name,
-                    source_relative_path=source_relative_path,
-                )
-                self.running_jobs[job_key] = job_info
-                
-                # 保存新任务到文件
+                existing = self.running_jobs[job_key]
+                if existing.attempt_id != attempt_id or not existing.job_id:
+                    return {"status": "error", "error": "A previous submission is being reconciled"}
                 self._save_running_jobs()
+                return {"status": "already_running", "job_id": existing.job_id}
 
+            received = self._submission_receipt(attempt_id)
+            if received:
+                return {"status": "already_running", "job_id": received}
+            job_info = JobInfo("", pipeline_id, step_name, datetime.now(), datetime.now(),
+                               h5_image_name, source_relative_path, attempt_id=attempt_id)
+            job_id = await self._submit_tracked(job_info)
+            if job_id:
                 # 通知 core_server_api 步骤已开始
                 await self._notify_step_started(pipeline_id, step_name, job_id)
                 
@@ -294,9 +358,7 @@ class PipelineWorker:
                 return {"status": "failed", "error": "作业提交失败"}
                 
         except Exception as e:
-            logger.error(f"开始步骤时发生错误: {e}")
-            if not source_relative_path:
-                await self._notify_step_failed(pipeline_id, step_name, str(e))
+            logger.exception("Could not durably acknowledge %s/%s", pipeline_id, step_name)
             return {"status": "error", "error": str(e)}
     
     def _resolve_h5_path(
@@ -404,7 +466,11 @@ class PipelineWorker:
             logger.info(f"提交 sbatch 作业: {temp_script_path}")
 
             # 提交作业
-            cmd = ["sbatch", temp_script_path]
+            tracked = self.running_jobs.get(f"{pipeline_id}_{step_name}")
+            cmd = ["sbatch"]
+            if tracked and tracked.submission_key:
+                cmd.append("--job-name=hndb-" + tracked.submission_key)
+            cmd.append(temp_script_path)
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
             
             # 解析作业ID
@@ -414,14 +480,15 @@ class PipelineWorker:
                 logger.info(f"Sbatch 作业提交成功: {job_id}")
                 return job_id
             else:
-                logger.error(f"无法解析作业ID: {output}")
-                return None
+                raise RuntimeError("Slurm returned an ambiguous submission acknowledgement")
                 
-        except PermissionError:
+        except RuntimeError:
             raise
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Sbatch 命令执行失败: {e.stderr}")
-            return None
+        except PermissionError as exc:
+            logger.error("Slurm input or output permission denied: %s", exc)
+            raise
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Slurm submission was not acknowledged: {exc.stderr}") from exc
         except Exception as e:
             logger.error(f"提交 sbatch 作业时发生错误: {e}")
             return None
@@ -461,6 +528,10 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
     async def _check_job_status(self, job_info: JobInfo) -> str:
         """检查作业状态"""
         try:
+            if not job_info.job_id and job_info.status in {"SUBMIT_FAILED", "FAILED"}:
+                return "FAILED"
+            if not job_info.job_id and (not job_info.submission_key or not self._recover_submission(job_info)):
+                return "UNKNOWN"
             cmd = ["squeue", "-j", job_info.job_id, "-h", "-o", "%T"]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
             
@@ -571,6 +642,8 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                     cfg.SlurmScriptPath, f'progress_{job_info.job_id}.json'))
             
             update_data = {
+                "attempt_id": job_info.attempt_id,
+                "job_id": job_info.job_id,
                 "status": step_status,
                 "progress": progress,
                 "error_message": ""
@@ -599,6 +672,8 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                 logger.debug(f"跳过作业完成处理，worker 已关闭或 http_client 不可用: {job_info.job_id}")
                 return False
                 
+            if job_info.job_id:
+                self._submission_receipt(job_info.attempt_id, job_info.job_id)
             if final_status == "COMPLETED":
                 expected_output = self._expected_output_path(job_info)
                 if expected_output and (
@@ -618,6 +693,7 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                 # 调用完成API
                 url = f"{self.core_server_url}/api/pipeline/{job_info.pipeline_id}/step/{job_info.step_name}/complete"
                 complete_data = {
+                    "attempt_id": job_info.attempt_id,
                     "job_id": job_info.job_id,
                     "completion_time": datetime.now().isoformat()
                 }
@@ -633,11 +709,12 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
             else:
                 # 检查是否可以重试
                 # An operator cancellation is intentional; never resubmit it.
-                if final_status != "CANCELLED" and job_info.retry_count < 2:
+                if final_status != "CANCELLED" and job_info.job_id and job_info.retry_count < 2:
                     url = (f"{self.core_server_url}/api/pipeline/{job_info.pipeline_id}"
                            f"/step/{job_info.step_name}/retry-check")
                     # Live artifact checks on the pooled disks can take over 30 seconds.
-                    response = await self.http_client.post(url, timeout=httpx.Timeout(120.0, connect=5.0))
+                    response = await self.http_client.post(url, json={"attempt_id": job_info.attempt_id},
+                                                           timeout=httpx.Timeout(120.0, connect=5.0))
                     if response.status_code == 409:
                         return await self._notify_step_failed(
                             job_info.pipeline_id, job_info.step_name,
@@ -656,24 +733,10 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                         f"作业失败: {job_info.job_id} (状态: {final_status}), 尝试重试 ({job_info.retry_count + 1}/2)")
 
                     # 重新提交作业
-                    new_job_id = await self._submit_sbatch_job(
-                        job_info.pipeline_id,
-                        job_info.step_name,
-                        job_info.h5_image_name,
-                        job_info.source_relative_path,
-                    )
-
+                    job_info.attempt_id = decision.get("attempt_id")
+                    job_info.retry_count += 1
+                    new_job_id = await self._submit_tracked(job_info)
                     if new_job_id:
-                        # 更新作业信息
-                        job_info.job_id = new_job_id
-                        job_info.status = "PENDING"
-                        job_info.retry_count += 1
-                        job_info.submit_time = datetime.now()
-                        job_info.last_check_time = datetime.now()
-
-                        # 保存更新后的状态
-                        self._save_running_jobs()
-
                         # 通知 core_server_api 步骤重新开始 (可选，或者保持 RUNNING 状态)
                         # 这里我们选择发送一个新的 started 通知，更新 job_id
                         await self._notify_step_started(job_info.pipeline_id, job_info.step_name, new_job_id)
@@ -719,7 +782,9 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                 return
                 
             url = f"{self.core_server_url}/api/pipeline/{pipeline_id}/step/{step_name}"
+            tracked = self.running_jobs.get(f"{pipeline_id}_{step_name}")
             update_data = {
+                "attempt_id": tracked.attempt_id if tracked else None,
                 "status": StepStatusEnum.RUNNING.value,
                 "start_time": datetime.utcnow().isoformat() + 'Z',
                 "progress": 0,
@@ -750,7 +815,10 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                 return False
                 
             url = f"{self.core_server_url}/api/pipeline/{pipeline_id}/step/{step_name}/fail"
+            tracked = self.running_jobs.get(f"{pipeline_id}_{step_name}")
             error_data = {
+                "attempt_id": tracked.attempt_id if tracked else None,
+                "job_id": tracked.job_id if tracked else None,
                 "error_message": error_message,
                 "failure_time": datetime.now().isoformat()
             }
@@ -1211,6 +1279,7 @@ async def start_step_endpoint(
         h5_image_name=request.h5_image_name,
         source_relative_path=request.source_relative_path,
         force_restart=request.force_restart,
+        attempt_id=request.attempt_id,
     )
     
     # 根据返回结果构造响应
@@ -1219,6 +1288,7 @@ async def start_step_endpoint(
             "message": f"步骤 {request.step_name} 已在运行中",
             "pipeline_id": request.pipeline_id,
             "status": "already_running",
+            "attempt_id": request.attempt_id,
             "job_id": result.get("job_id")
         }
     elif result["status"] == "submitted":
@@ -1226,6 +1296,7 @@ async def start_step_endpoint(
             "message": f"步骤 {request.step_name} 开始请求已提交",
             "pipeline_id": request.pipeline_id,
             "status": "submitted",
+            "attempt_id": request.attempt_id,
             "job_id": result.get("job_id")
         }
     elif result["status"] == "failed":

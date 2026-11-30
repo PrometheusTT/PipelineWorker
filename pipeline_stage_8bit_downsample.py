@@ -1,5 +1,6 @@
 from v3d_io import load_v3d_raw_img_file, save_v3d_raw_img_file
 from published_output import complete_v3draw, publish_derived_file
+from processing_progress import report_progress
 import numpy as np
 import os
 import struct
@@ -330,6 +331,7 @@ def downsample_v3d_image_chunked(input_filename, output_filename=None,
             
             processed_z += current_chunk_size
             total_chunks += 1
+            report_progress(processed_z, effective_z_size)
             
             # 显示内存使用情况
             current_memory = get_memory_usage()

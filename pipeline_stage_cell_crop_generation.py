@@ -3,8 +3,10 @@ import os
 import pandas as pd
 import numpy as np
 from v3dpy.loaders import Raw, PBD
-from published_output import complete_tiff, nonempty_file, publish_derived_file
+from published_output import complete_tiff, complete_pbd, publish_derived_file
 from sample_preparation_paths import resolve_crop_metadata_root
+from crop_metadata_validation import validated_cell_ids
+from processing_progress import report_progress
 
 import os
 import pandas as pd
@@ -156,6 +158,8 @@ def main(h5_path):
     if somalist is None:
         print("Soma info not found for:", docid)
         raise Exception("Soma info not found for: " + docid)
+    cell_ids = validated_cell_ids(df['Cell ID'].tolist(), len(somalist))
+    this_sid = cell_ids[0]
     
     print('Now:', docid, 'Somas=', somalist.shape[0])
     
@@ -207,7 +211,7 @@ def main(h5_path):
         out_mip_dir = os.path.join(cfg.Cell_MIPsDirectory, fp2dbdirs(this_sid))
         os.makedirs(out_mip_dir, exist_ok=True)
         mip_file = os.path.join(out_mip_dir, str(this_sid) + '.tif')
-        if not nonempty_file(out_file) or not complete_tiff(mip_file):
+        if not complete_pbd(out_file) or not complete_tiff(mip_file):
             # Compute once even if a previous run published only one output.
             cropped_img = img[:, :, y_start:y_end, x_start:x_end]
             publish_derived_file(
@@ -215,7 +219,7 @@ def main(h5_path):
                 lambda temporary: cell_pbd_saver.save(
                     temporary, np.array(cropped_img)
                 ),
-                nonempty_file,
+                complete_pbd,
             )
             from skimage import io
 
@@ -233,8 +237,9 @@ def main(h5_path):
         this_sid += 1
         
         # 检查保存是否成功
-        if not nonempty_file(out_file) or not complete_tiff(mip_file):
+        if not complete_pbd(out_file) or not complete_tiff(mip_file):
             raise RuntimeError(f"Failed to publish crop outputs for cell {this_sid - 1}")
+        report_progress(this_sid - cell_ids[0], len(cell_ids))
  
 
 if __name__ == '__main__':

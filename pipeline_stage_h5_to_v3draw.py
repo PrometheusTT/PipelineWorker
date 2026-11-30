@@ -8,6 +8,7 @@ from functools import reduce
 import psutil
 import tqdm
 from published_output import complete_v3draw, publish_derived_file
+from processing_progress import report_progress
 
 try:
     from v3d_io import write_v3d_header, append_v3d_chunk
@@ -189,6 +190,7 @@ def process_h5_to_v3draw(input_file, output_folder, chunk_size_z=16, output_file
         # 写入当前Z切片到文件
         if not append_v3d_chunk(out_file, chunk_to_write):
             raise Exception(f"Failed to write Z chunk {z_chunk_idx}")
+        report_progress(z_end, Z)
         
         # 释放内存
         del z_chunk_data, chunk_to_write

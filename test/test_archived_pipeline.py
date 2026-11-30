@@ -27,6 +27,16 @@ def tiny_v3draw():
 
 
 class ArchivedPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_running_crop_reports_measured_progress_instead_of_fixed_half(self):
+        script_dir = Path(self.temp.name)/'slurm'
+        script_dir.mkdir()
+        (script_dir/'progress_42.json').write_text('{"progress":73}')
+        self.worker.is_running = True
+        self.worker.http_client.put = AsyncMock(return_value=SimpleNamespace(status_code=200))
+        with patch.object(module.cfg, 'SlurmScriptPath', str(script_dir)):
+            await self.worker._update_job_progress(self.job('cell_crop_generation'), 'RUNNING')
+        self.assertEqual(self.worker.http_client.put.call_args.kwargs['json']['progress'], 73)
+
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.old_cwd = os.getcwd()

@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from published_output import complete_v3draw, publish_derived_file
+from published_output import complete_v3draw, complete_pbd, complete_tiff, publish_derived_file
+from unittest.mock import patch
 
 
 def tiny_v3draw(payload=b"\x01\x02"):
@@ -19,6 +20,27 @@ def tiny_v3draw(payload=b"\x01\x02"):
 
 
 class PublishedOutputTests(unittest.TestCase):
+    def test_scientific_mip_validation_does_not_decode_or_disable_pixel_guard(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as directory:
+            target=Path(directory)/'mip.tif'
+            Image.new('L',(5,7),color=12).save(target)
+            with patch.object(Image,'MAX_IMAGE_PIXELS',1):
+                self.assertTrue(complete_tiff(target))
+                self.assertEqual(Image.MAX_IMAGE_PIXELS,1)
+            with target.open('r+b') as handle:
+                handle.truncate(target.stat().st_size-1)
+            self.assertFalse(complete_tiff(target))
+
+    def test_crop_resume_rebuilds_nonempty_corrupt_pbd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)/'123.v3dpbd'
+            target.write_bytes(b'interrupted crop')
+            self.assertFalse(complete_pbd(target))
+            payload = (b'v3d_volume_pkbitdf_encod'+b'L'+struct.pack('<h4I',1,2,1,1,1)+b'\x01\x02')
+            publish_derived_file(target, lambda temporary: Path(temporary).write_bytes(payload), complete_pbd)
+            self.assertTrue(complete_pbd(target))
+
     def test_v3draw_rejects_truncated_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "image.v3draw"

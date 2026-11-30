@@ -1,5 +1,6 @@
 from v3d_io import load_v3d_raw_img_file, save_v3d_raw_img_file
 from published_output import complete_v3draw, publish_derived_file
+from processing_progress import report_progress
 import numpy as np
 import os
 import struct
@@ -127,6 +128,7 @@ def process_chunk_minmax_scan(filename, header_info, chunk_size_mb=512):
             
             processed_pixels += current_chunk_pixels
             chunk_count += 1
+            report_progress(processed_pixels, total_pixels, span=50)
             
             # 显示进度
             progress = (processed_pixels / total_pixels) * 100
@@ -257,6 +259,9 @@ def convert_16bit_to_8bit_chunked(input_filename, output_filename=None, scaling_
                 
                 processed_pixels += current_chunk_pixels
                 chunk_count += 1
+                report_progress(processed_pixels, total_pixels,
+                                start=50 if scaling_method == 'minmax' else 0,
+                                span=50 if scaling_method == 'minmax' else 100)
                 
                 # 显示进度
                 progress = (processed_pixels / total_pixels) * 100

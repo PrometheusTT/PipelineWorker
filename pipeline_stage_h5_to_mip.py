@@ -2,6 +2,7 @@ import numpy as np
 import h5py
 import os
 from published_output import complete_tiff, publish_derived_file
+from processing_progress import report_progress
 from functools import reduce
 from PIL import Image
 from skimage import exposure, filters, morphology
@@ -197,6 +198,7 @@ def compute_mip_chunked(input_file, level, datasets_info, arrangements, chunk_si
         
         del chunk_mip
         gc.collect()
+        report_progress(z_end, total_z, span=95)
         
         # 显示内存使用情况
         current_memory = get_memory_usage()

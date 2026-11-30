@@ -29,6 +29,7 @@ from pydantic import BaseModel
 import uvicorn
 import config as cfg
 from published_output import complete_tiff, complete_v3draw
+from processing_progress import read_progress
 
 # 配置日志
 logging.basicConfig(
@@ -444,6 +445,7 @@ export PIPELINE_ID={shlex.quote(pipeline_id)}
 export STEP_NAME={shlex.quote(step_name)}
 export WORKER_ID={shlex.quote(self.worker_id)}
 export CORE_SERVER_URL={shlex.quote(self.core_server_url)}
+export HNDB_PIPELINE_PROGRESS_FILE={shlex.quote(temp_script_root_path)}/progress_${{SLURM_JOB_ID}}.json
 
 # 执行处理脚本
 exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path {shlex.quote(image_path)}
@@ -493,7 +495,7 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                     "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
                     "NODE_FAIL", "OUT_OF_MEMORY",
                 }
-                for job_key, job_info in self.running_jobs.items():
+                for job_key, job_info in list(self.running_jobs.items()):
                     # 检查作业状态
                     current_status = await self._check_job_status(job_info)
                     if current_status == "UNKNOWN":
@@ -503,12 +505,11 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                         logger.info(f"作业状态变化: {job_info.job_id} {job_info.status} -> {current_status}")
                         job_info.status = current_status
                         
-                        # 更新进度
-                        if current_status not in final_states:
-                            await self._update_job_progress(job_info, current_status)
-
                         # 保存状态变化到文件
                         self._save_running_jobs()
+
+                    if current_status not in final_states:
+                        await self._update_job_progress(job_info, current_status)
 
                     # 处理已完成或失败的作业
                     if current_status in final_states:
@@ -550,12 +551,14 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
             # 根据状态设置进度
             progress = 0
             if step_status == StepStatusEnum.RUNNING.value:
-                progress = 50  # 可以根据实际情况调整
+                progress = read_progress(os.path.join(
+                    cfg.SlurmScriptPath, f'progress_{job_info.job_id}.json'))
             elif step_status == StepStatusEnum.COMPLETED.value:
                 progress = 100
             elif step_status == StepStatusEnum.FAILED.value:
                 # 如果之前在运行，保持进度；否则设为0
-                progress = 50 if job_info.status == "RUNNING" else 0
+                progress = read_progress(os.path.join(
+                    cfg.SlurmScriptPath, f'progress_{job_info.job_id}.json'))
             
             update_data = {
                 "status": step_status,
@@ -688,7 +691,7 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
             url = f"{self.core_server_url}/api/pipeline/{pipeline_id}/step/{step_name}"
             update_data = {
                 "status": StepStatusEnum.RUNNING.value,
-                "start_time": datetime.now().isoformat(),
+                "start_time": datetime.utcnow().isoformat() + 'Z',
                 "progress": 0,
                 "job_id": job_id
             }
@@ -823,8 +826,8 @@ exec {shlex.quote(cfg.ProcessingPython)} {shlex.quote(script_path)} --image-path
                     "pipeline_id": job.pipeline_id,
                     "step_name": job.step_name,
                     "status": job.status,
-                    "submit_time": job.submit_time.isoformat(),
-                    "last_check_time": job.last_check_time.isoformat(),
+                    "submit_time": job.submit_time.astimezone().isoformat(),
+                    "last_check_time": job.last_check_time.astimezone().isoformat(),
                     "h5_image_name": job.h5_image_name
                 }
                 for job in self.running_jobs.values()
